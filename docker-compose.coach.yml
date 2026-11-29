@@ -1,0 +1,101 @@
+# Self-hosted "coach" stack: HealthSync API + Postgres + read-only MCP server.
+# Usage: cp .env.coach.example .env && fill in secrets, then
+#   docker compose -f docker-compose.coach.yml up -d --build
+name: healthsync-coach
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-healthsync}
+      POSTGRES_USER: ${POSTGRES_USER:-healthsync}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - healthsync-coach-pgdata:/var/lib/postgresql/data
+    networks: [coach]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-healthsync}:${POSTGRES_PASSWORD:?}@db:5432/${POSTGRES_DB:-healthsync}
+      API_TOKEN: ${API_TOKEN:?Set API_TOKEN in .env}
+      TOKEN_HASH_SECRET: ${TOKEN_HASH_SECRET:?Set TOKEN_HASH_SECRET in .env}
+      HOSTED_PUBLIC_BASE_URL: ${HOSTED_PUBLIC_BASE_URL:-}
+      HOSTED_PROVISIONING_ENABLED: "false"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [coach]
+    ports:
+      - "127.0.0.1:${API_HOST_PORT:-18090}:8080"
+      # Optional second bind (e.g. your Tailscale IP). Defaults to an unused loopback alias.
+      - "${API_EXTRA_BIND:-127.0.0.2}:${API_HOST_PORT:-18090}:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  # One-shot, idempotent: creates the SELECT-only role used by the MCP server.
+  mcp-grants:
+    image: postgres:16-alpine
+    restart: "no"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks: [coach]
+    environment:
+      PGHOST: db
+      PGUSER: ${POSTGRES_USER:-healthsync}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: ${POSTGRES_DB:-healthsync}
+      MCP_DB_PASSWORD: ${MCP_DB_PASSWORD:?Set MCP_DB_PASSWORD in .env}
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        psql -v ON_ERROR_STOP=1 -v pw="$$MCP_DB_PASSWORD" <<'SQL'
+        SELECT format('CREATE ROLE mcp_ro LOGIN PASSWORD %L', :'pw')
+          WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mcp_ro') \gexec
+        SELECT format('ALTER ROLE mcp_ro PASSWORD %L', :'pw') \gexec
+        SELECT format('GRANT CONNECT ON DATABASE %I TO mcp_ro', current_database()) \gexec
+        GRANT USAGE ON SCHEMA public TO mcp_ro;
+        GRANT SELECT ON health_metrics, health_workouts, sync_batches TO mcp_ro;
+        SQL
+
+  mcp:
+    build:
+      context: .
+      dockerfile: mcp/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      mcp-grants:
+        condition: service_completed_successfully
+    environment:
+      MCP_DATABASE_URL: postgresql://mcp_ro:${MCP_DB_PASSWORD}@db:5432/${POSTGRES_DB:-healthsync}
+      MCP_TOKEN: ${MCP_TOKEN:?Set MCP_TOKEN in .env}
+      MCP_TIMEZONE: ${MCP_TIMEZONE:-Europe/London}
+      MCP_PORT: "8090"
+    networks: [coach]
+    ports:
+      - "127.0.0.1:${MCP_HOST_PORT:-18091}:8090"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8090/healthz')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+networks:
+  coach:
+
+volumes:
+  healthsync-coach-pgdata:

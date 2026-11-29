@@ -26,3 +26,16 @@ See [Contributing](CONTRIBUTING.md) for testing and reporting issues.
 ## License
 
 Copyright 2026 megabyte0x. Licensed under [Apache 2.0](LICENSE).
+
+## Coach stack: remote MCP server (self-hosted)
+
+`docker-compose.coach.yml` runs the API, Postgres and a thin **read-only MCP server** (`mcp/server.py`, Streamable HTTP at `/mcp`, `Authorization: Bearer $MCP_TOKEN`) so an AI assistant can act as a training coach.
+
+```bash
+cp .env.coach.example .env && chmod 600 .env   # fill secrets: openssl rand -hex 32
+docker compose -f docker-compose.coach.yml up -d --build
+```
+
+- API (iOS upload): `127.0.0.1:18090` — put it behind HTTPS (e.g. Cloudflare Tunnel) and enter the base URL + `API_TOKEN` in the app.
+- MCP: `127.0.0.1:18091/mcp`; the DB user is a `SELECT`-only role (`mcp_ro`) limited to `health_metrics`, `health_workouts`, `sync_batches`.
+- Tools: `get_daily_recovery_summary`, `get_hrv_rhr_trends`, `get_sleep_history`, `get_recent_workouts`, `query_metric`, `list_metric_types`.
