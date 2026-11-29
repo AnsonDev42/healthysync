@@ -74,8 +74,8 @@ services:
 
   mcp:
     build:
-      context: .
-      dockerfile: mcp/Dockerfile
+      context: ./mcp
+      dockerfile: Dockerfile
     restart: unless-stopped
     depends_on:
       mcp-grants:
